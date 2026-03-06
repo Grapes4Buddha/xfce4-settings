@@ -498,6 +498,23 @@ xfce_displays_helper_get_matching_profile (XfceDisplaysHelper *helper)
     }
     else
     {
+        /* Multiple profiles match: prefer the one that was last active */
+        gchar *active = xfconf_channel_get_string (helper->channel, ACTIVE_PROFILE, NULL);
+        if (active != NULL)
+        {
+            GList *lp = g_list_find_custom (profiles, active, (GCompareFunc) g_strcmp0);
+            if (lp != NULL)
+            {
+                gchar *result = g_strdup (lp->data);
+                xfsettings_dbg (XFSD_DEBUG_DISPLAYS,
+                                "Found %d matching display profiles, preferring last active.",
+                                g_list_length (profiles));
+                g_list_free_full (profiles, g_free);
+                g_free (active);
+                return result;
+            }
+            g_free (active);
+        }
         xfsettings_dbg (XFSD_DEBUG_DISPLAYS, "Found %d matching display profiles.", g_list_length (profiles));
     }
 
