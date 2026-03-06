@@ -67,8 +67,12 @@ enum
 enum
 {
     COLUMN_ICON,
-    COLUMN_NAME,
-    COLUMN_HASH,
+    COLUMN_NAME,        /* Profile name (plain text, used in operation dialogs) */
+    COLUMN_HASH,        /* Profile hash key (hidden, used for apply/delete) */
+    COLUMN_MONITORS,    /* Comma-separated monitor display names */
+    COLUMN_PORTS,       /* Comma-separated connector/port names */
+    COLUMN_FOREGROUND,  /* Row text color: "#888888" for non-matching, NULL for default */
+    COLUMN_MATCHES,     /* TRUE if profile matches currently connected displays (hidden) */
     N_COLUMNS
 };
 
@@ -152,6 +156,9 @@ static guint active_output;
 
 /* Pointer to the used randr structure */
 static XfceRandr *xfce_randr = NULL;
+
+/* Reference to the profile list name column (so we can update its title) */
+static GtkTreeViewColumn *profile_list_column = NULL;
 
 /* event base for XRandR notifications */
 static gint randr_event_base;
@@ -1623,6 +1630,112 @@ display_settings_minimal_profile_populate (GtkBuilder *builder)
     g_list_free (profiles);
 }
 
+/* Non-profile xfconf keys that live at the top level of the displays channel */
+static const gchar *XFCONF_NON_PROFILE_KEYS[] = {
+    "Notify", "Default", "Fallback", "Schemes",
+    "AutoEnableProfiles", "IdentityPopups", "ActiveProfile",
+    NULL
+};
+
+/* Retrieve the display names and connector names for all monitors in a profile.
+ * Both out parameters are set to newly-allocated, comma-separated strings.
+ * A single xfconf properties query is made so the two can be read in one pass. */
+static void
+display_settings_profile_get_details (const gchar *profile_hash,
+                                      gchar      **out_monitor_names,
+                                      gchar      **out_port_names)
+{
+    GHashTable     *props;
+    GHashTableIter  iter;
+    gpointer        key, value;
+    GString        *monitors;
+    GString        *ports;
+    gchar          *prefix;
+
+    monitors = g_string_new (NULL);
+    ports    = g_string_new (NULL);
+
+    prefix = g_strdup_printf ("/%s", profile_hash);
+    props = xfconf_channel_get_properties (display_channel, prefix);
+    g_free (prefix);
+
+    if (props)
+    {
+        g_hash_table_iter_init (&iter, props);
+        while (g_hash_table_iter_next (&iter, &key, &value))
+        {
+            gchar **parts = g_strsplit ((const gchar *)key, "/", -1);
+            /* Monitor entries live at /{hash}/{port} — exactly 3 parts */
+            if (g_strv_length (parts) == 3)
+            {
+                gchar *display_name = xfconf_channel_get_string (display_channel, (gchar *)key, NULL);
+
+                if (ports->len > 0)
+                    g_string_append (ports, ", ");
+                g_string_append (ports, parts[2]);
+
+                if (display_name && *display_name)
+                {
+                    if (monitors->len > 0)
+                        g_string_append (monitors, ", ");
+                    g_string_append (monitors, display_name);
+                }
+                g_free (display_name);
+            }
+            g_strfreev (parts);
+        }
+        g_hash_table_destroy (props);
+    }
+
+    *out_monitor_names = g_string_free (monitors, FALSE);
+    *out_port_names    = g_string_free (ports, FALSE);
+}
+
+/* Return a list of all profile hashes in the displays channel (unfiltered by EDID). */
+static GList *
+display_settings_get_all_profile_hashes (void)
+{
+    GHashTable     *properties;
+    GList          *channel_contents;
+    GList          *result = NULL;
+    GList          *current;
+
+    properties = xfconf_channel_get_properties (display_channel, NULL);
+    if (!properties)
+        return NULL;
+
+    channel_contents = g_hash_table_get_keys (properties);
+    current = g_list_first (channel_contents);
+    while (current)
+    {
+        gchar **parts = g_strsplit ((const gchar *)current->data, "/", -1);
+        if (g_strv_length (parts) == 2)  /* Top-level: /{hash} */
+        {
+            const gchar *name = parts[1];
+            gboolean is_system = FALSE;
+            gint i;
+
+            for (i = 0; XFCONF_NON_PROFILE_KEYS[i]; i++)
+            {
+                if (g_strcmp0 (name, XFCONF_NON_PROFILE_KEYS[i]) == 0)
+                {
+                    is_system = TRUE;
+                    break;
+                }
+            }
+            if (!is_system && !g_list_find_custom (result, name, (GCompareFunc)strcmp))
+                result = g_list_prepend (result, g_strdup (name));
+        }
+        g_strfreev (parts);
+        current = g_list_next (current);
+    }
+
+    g_list_free (channel_contents);
+    g_hash_table_destroy (properties);
+
+    return result;
+}
+
 static void
 display_settings_profile_list_init (GtkBuilder *builder)
 {
@@ -1633,26 +1746,62 @@ display_settings_profile_list_init (GtkBuilder *builder)
 
     store = gtk_list_store_new (N_COLUMNS,
                                 G_TYPE_ICON,
-                                G_TYPE_STRING,
-                                G_TYPE_STRING);
+                                G_TYPE_STRING,   /* COLUMN_NAME */
+                                G_TYPE_STRING,   /* COLUMN_HASH */
+                                G_TYPE_STRING,   /* COLUMN_MONITORS */
+                                G_TYPE_STRING,   /* COLUMN_PORTS */
+                                G_TYPE_STRING,   /* COLUMN_FOREGROUND */
+                                G_TYPE_BOOLEAN); /* COLUMN_MATCHES */
 
     treeview = gtk_builder_get_object (builder, "randr-profile");
     gtk_tree_view_set_model (GTK_TREE_VIEW (treeview), GTK_TREE_MODEL (store));
-    /* Setup Profile name column */
+    /* Icon column: active-profile indicator */
     column = gtk_tree_view_column_new ();
     renderer = gtk_cell_renderer_pixbuf_new ();
-    gtk_tree_view_column_pack_start (column, renderer, TRUE);
+    gtk_tree_view_column_pack_start (column, renderer, FALSE);
     gtk_tree_view_column_set_attributes (column, renderer, "gicon", COLUMN_ICON, NULL);
     gtk_tree_view_append_column (GTK_TREE_VIEW (treeview), column);
-    /* Setup Profile name column */
+    /* Profile name column */
     column = gtk_tree_view_column_new ();
-    gtk_tree_view_column_set_title (column, _("Profiles matching the currently connected displays"));
+    gtk_tree_view_column_set_title (column, _("Profile"));
     renderer = gtk_cell_renderer_text_new ();
+    g_object_set (G_OBJECT (renderer), "weight", PANGO_WEIGHT_BOLD, "ellipsize", PANGO_ELLIPSIZE_END, NULL);
     gtk_tree_view_column_pack_start (column, renderer, TRUE);
-    gtk_tree_view_column_set_attributes (column, renderer, "text", COLUMN_NAME, NULL);
-    g_object_set (G_OBJECT (renderer), "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    gtk_tree_view_column_set_attributes (column, renderer,
+                                         "text", COLUMN_NAME,
+                                         "foreground", COLUMN_FOREGROUND,
+                                         NULL);
+    gtk_tree_view_column_set_resizable (column, TRUE);
+    gtk_tree_view_column_set_expand (column, TRUE);
     gtk_tree_view_append_column (GTK_TREE_VIEW (treeview), column);
-    /* Setup Profile hash column */
+    profile_list_column = column;
+    /* Monitor display-name column */
+    column = gtk_tree_view_column_new ();
+    gtk_tree_view_column_set_title (column, _("Monitor(s)"));
+    renderer = gtk_cell_renderer_text_new ();
+    g_object_set (G_OBJECT (renderer), "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    gtk_tree_view_column_pack_start (column, renderer, TRUE);
+    gtk_tree_view_column_set_attributes (column, renderer,
+                                         "text", COLUMN_MONITORS,
+                                         "foreground", COLUMN_FOREGROUND,
+                                         NULL);
+    gtk_tree_view_column_set_resizable (column, TRUE);
+    gtk_tree_view_column_set_expand (column, TRUE);
+    gtk_tree_view_append_column (GTK_TREE_VIEW (treeview), column);
+    /* Connector/port column */
+    column = gtk_tree_view_column_new ();
+    gtk_tree_view_column_set_title (column, _("Connector(s)"));
+    renderer = gtk_cell_renderer_text_new ();
+    g_object_set (G_OBJECT (renderer), "ellipsize", PANGO_ELLIPSIZE_END, NULL);
+    gtk_tree_view_column_pack_start (column, renderer, TRUE);
+    gtk_tree_view_column_set_attributes (column, renderer,
+                                         "text", COLUMN_PORTS,
+                                         "foreground", COLUMN_FOREGROUND,
+                                         NULL);
+    gtk_tree_view_column_set_resizable (column, TRUE);
+    gtk_tree_view_column_set_expand (column, TRUE);
+    gtk_tree_view_append_column (GTK_TREE_VIEW (treeview), column);
+    /* Profile hash column (hidden, used for apply/delete operations) */
     column = gtk_tree_view_column_new ();
     renderer = gtk_cell_renderer_text_new ();
     gtk_tree_view_column_pack_start (column, renderer, TRUE);
@@ -1670,16 +1819,21 @@ display_settings_profile_list_populate (GtkBuilder *builder)
     GObject          *treeview;
     GtkTreeIter       iter;
     GList            *profiles = NULL;
+    GList            *all_profiles = NULL;
     GList            *current;
     gchar           **display_infos;
+    GObject          *toggle;
+    gboolean          show_all;
 
-    /* create a new list store */
     store = gtk_list_store_new (N_COLUMNS,
                                 G_TYPE_ICON,
-                                G_TYPE_STRING,
-                                G_TYPE_STRING);
+                                G_TYPE_STRING,   /* COLUMN_NAME */
+                                G_TYPE_STRING,   /* COLUMN_HASH */
+                                G_TYPE_STRING,   /* COLUMN_MONITORS */
+                                G_TYPE_STRING,   /* COLUMN_PORTS */
+                                G_TYPE_STRING,   /* COLUMN_FOREGROUND */
+                                G_TYPE_BOOLEAN); /* COLUMN_MATCHES */
 
-    /* set up the new combobox which will replace the above combobox */
     treeview = gtk_builder_get_object (builder, "randr-profile");
     gtk_tree_view_set_model (GTK_TREE_VIEW (treeview), GTK_TREE_MODEL (store));
 
@@ -1687,42 +1841,63 @@ display_settings_profile_list_populate (GtkBuilder *builder)
     profiles = display_settings_get_profiles (display_infos, display_channel);
     g_strfreev (display_infos);
 
-    /* Populate treeview */
-    current = g_list_first (profiles);
+    toggle = gtk_builder_get_object (builder, "switch-profile-filter");
+    /* Switch ON = show only matching profiles (default); OFF = show all */
+    show_all = toggle ? !gtk_switch_get_active (GTK_SWITCH (toggle)) : FALSE;
+
+    if (show_all)
+        all_profiles = display_settings_get_all_profile_hashes ();
+    else
+    {
+        GList *l;
+        for (l = profiles; l; l = l->next)
+            all_profiles = g_list_prepend (all_profiles, g_strdup ((gchar *)l->data));
+        all_profiles = g_list_reverse (all_profiles);
+    }
+
+    current = g_list_first (all_profiles);
     while (current)
     {
-        gchar *property;
-        gchar *profile_name;
-        gchar *active_profile_hash;
-        GIcon *icon = NULL;
+        gchar    *property;
+        gchar    *profile_name;
+        gchar    *active_profile_hash;
+        gchar    *monitor_names;
+        gchar    *port_names;
+        GIcon    *icon = NULL;
+        gboolean  matches;
 
-        /* use the display string value of the profile hash property */
         property = g_strdup_printf ("/%s", (gchar *)current->data);
         profile_name = xfconf_channel_get_string (display_channel, property, NULL);
         active_profile_hash = xfconf_channel_get_string (display_channel, "/ActiveProfile", "Default");
+        display_settings_profile_get_details ((gchar *)current->data, &monitor_names, &port_names);
 
-        /* highlight the currently active profile */
+        matches = g_list_find_custom (profiles, current->data, (GCompareFunc)strcmp) != NULL;
+
         if (g_strcmp0 ((gchar *)current->data, active_profile_hash) == 0)
-        {
             icon = g_themed_icon_new_with_default_fallbacks ("object-select-symbolic");
-        }
 
         gtk_list_store_append (store, &iter);
         gtk_list_store_set (store, &iter,
-                            COLUMN_ICON, icon,
-                            COLUMN_NAME, profile_name,
-                            COLUMN_HASH, (gchar *)current->data,
+                            COLUMN_ICON,       icon,
+                            COLUMN_NAME,       profile_name,
+                            COLUMN_HASH,       (gchar *)current->data,
+                            COLUMN_MONITORS,   monitor_names,
+                            COLUMN_PORTS,      port_names,
+                            COLUMN_FOREGROUND, matches ? NULL : "#888888",
+                            COLUMN_MATCHES,    matches,
                             -1);
 
         current = g_list_next (current);
         g_free (property);
         g_free (profile_name);
         g_free (active_profile_hash);
+        g_free (monitor_names);
+        g_free (port_names);
         if (icon)
             g_object_unref (icon);
     }
 
-    /* Release the store */
+    g_list_free_full (all_profiles, g_free);
     g_list_free (profiles);
     g_object_unref (G_OBJECT (store));
 }
@@ -1936,19 +2111,24 @@ display_setting_apply (GtkWidget *widget, GtkBuilder *builder)
 static void
 display_settings_profile_changed (GtkTreeSelection *selection, GtkBuilder *builder)
 {
-    GObject *button;
-    GtkTreeModel      *model;
-    GtkTreeIter        iter;
-    gboolean selected;
+    GObject      *button;
+    GtkTreeModel *model;
+    GtkTreeIter   iter;
+    gboolean      selected;
+    gboolean      matches = TRUE;
 
     selected = gtk_tree_selection_get_selected (selection, &model, &iter);
 
+    /* For non-matching profiles (shown via "show all"), disable apply/save */
+    if (selected)
+        gtk_tree_model_get (model, &iter, COLUMN_MATCHES, &matches, -1);
+
     button = gtk_builder_get_object (builder, "button-profile-save");
-    gtk_widget_set_sensitive (GTK_WIDGET (button), selected);
+    gtk_widget_set_sensitive (GTK_WIDGET (button), selected && matches);
     button = gtk_builder_get_object (builder, "button-profile-delete");
     gtk_widget_set_sensitive (GTK_WIDGET (button), selected);
     button = gtk_builder_get_object (builder, "button-profile-apply");
-    gtk_widget_set_sensitive (GTK_WIDGET (button), selected);
+    gtk_widget_set_sensitive (GTK_WIDGET (button), selected && matches);
 }
 
 static void
@@ -1959,6 +2139,15 @@ display_settings_minimal_profile_apply (GtkToggleButton *widget, GtkBuilder *bui
         const gchar *profile_hash = g_object_get_data (G_OBJECT (widget), "profile");
         xfce_randr_apply (xfce_randr, profile_hash, display_channel);
     }
+}
+
+static gboolean
+display_settings_profile_filter_state_set (GtkSwitch  *widget,
+                                           gboolean    state,
+                                           GtkBuilder *builder)
+{
+    display_settings_profile_list_populate (builder);
+    return FALSE;
 }
 
 static void
@@ -2067,18 +2256,31 @@ display_settings_profile_create_cb (GtkWidget *widget, GtkBuilder *builder)
 static void
 display_settings_profile_create (GtkWidget *widget, GtkBuilder *builder)
 {
-    GObject *popover, *entry, *button, *infobar;
+    GObject *popover, *entry, *button, *infobar, *edid_warning;
+    gchar **display_infos;
+    GList *matching_profiles;
 
     /* Create a popover dialog for saving a new profile */
     popover = gtk_builder_get_object (builder, "popover-create-profile");
     entry = gtk_builder_get_object (builder, "entry-profile-create");
     button = gtk_builder_get_object (builder, "button-profile-create-cb");
     infobar = gtk_builder_get_object (builder, "profile-exists");
+    edid_warning = gtk_builder_get_object (builder, "profile-matches-edid");
 
     gtk_widget_show (GTK_WIDGET (popover));
     gtk_widget_hide (GTK_WIDGET (infobar));
     gtk_widget_grab_focus (GTK_WIDGET (entry));
     gtk_widget_grab_default (GTK_WIDGET (button));
+
+    /* Warn if a profile for this display configuration already exists */
+    display_infos = display_settings_get_display_infos ();
+    matching_profiles = display_settings_get_profiles (display_infos, display_channel);
+    if (matching_profiles != NULL)
+        gtk_widget_show_all (GTK_WIDGET (edid_warning));
+    else
+        gtk_widget_hide (GTK_WIDGET (edid_warning));
+    g_list_free_full (matching_profiles, g_free);
+    g_strfreev (display_infos);
 
     g_signal_connect (button, "clicked", G_CALLBACK (display_settings_profile_create_cb), builder);
 }
@@ -2409,6 +2611,10 @@ display_settings_dialog_new (GtkBuilder *builder)
 
     button = GTK_WIDGET (gtk_builder_get_object (builder, "button-profile-create"));
     g_signal_connect (G_OBJECT (button), "clicked", G_CALLBACK (display_settings_profile_create), builder);
+
+    button = GTK_WIDGET (gtk_builder_get_object (builder, "switch-profile-filter"));
+    g_signal_connect (G_OBJECT (button), "state-set",
+                      G_CALLBACK (display_settings_profile_filter_state_set), builder);
 
     /* Populate the combobox */
     display_settings_combobox_populate (builder);
