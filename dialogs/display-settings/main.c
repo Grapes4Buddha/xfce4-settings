@@ -2386,17 +2386,30 @@ display_setting_minimal_autoconnect_mode_changed (GtkComboBox *combobox,
 {
     gint value;
     gboolean state = TRUE;
-    GObject *auto_enable_profiles;
+    gboolean extend = FALSE;
+    GObject *widget;
 
     value = gtk_combo_box_get_active (combobox);
     /* On "Do nothing" disable the "auto-enable-profiles" option */
     if (value == 0)
       state = FALSE;
 
-    auto_enable_profiles = gtk_builder_get_object (builder, "auto-enable-profiles");
-    gtk_widget_set_sensitive (GTK_WIDGET (auto_enable_profiles), state);
-    auto_enable_profiles = gtk_builder_get_object (builder, "auto-enable-profiles-label");
-    gtk_widget_set_sensitive (GTK_WIDGET (auto_enable_profiles), state);
+    /* Show extend sub-options only when "Extend" (index 3) is selected */
+    extend = (value == 3);
+
+    widget = gtk_builder_get_object (builder, "auto-enable-profiles");
+    gtk_widget_set_sensitive (GTK_WIDGET (widget), state);
+    widget = gtk_builder_get_object (builder, "auto-enable-profiles-label");
+    gtk_widget_set_sensitive (GTK_WIDGET (widget), state);
+
+    widget = gtk_builder_get_object (builder, "label-extend-direction");
+    gtk_widget_set_visible (GTK_WIDGET (widget), extend);
+    widget = gtk_builder_get_object (builder, "extend-direction");
+    gtk_widget_set_visible (GTK_WIDGET (widget), extend);
+    widget = gtk_builder_get_object (builder, "label-external-primary");
+    gtk_widget_set_visible (GTK_WIDGET (widget), extend);
+    widget = gtk_builder_get_object (builder, "switch-external-primary");
+    gtk_widget_set_visible (GTK_WIDGET (widget), extend);
 }
 
 static void
@@ -2588,6 +2601,18 @@ display_settings_dialog_new (GtkBuilder *builder)
         gtk_combo_box_set_active (GTK_COMBO_BOX (combobox), NOTIFY_PROP_DEFAULT);
         display_setting_minimal_autoconnect_mode_changed ((GTK_COMBO_BOX (combobox)), builder);
     }
+
+    combobox = gtk_builder_get_object (builder, "extend-direction");
+    xfconf_g_property_bind (display_channel, "/NewDisplayExtendDirection", G_TYPE_INT, combobox,
+                            "active");
+    if (xfconf_channel_get_int (display_channel, "/NewDisplayExtendDirection", -1) == -1)
+        gtk_combo_box_set_active (GTK_COMBO_BOX (combobox), 0); /* default: right */
+
+    check = gtk_builder_get_object (builder, "switch-external-primary");
+    xfconf_g_property_bind (display_channel, "/NewDisplayExternalPrimary", G_TYPE_BOOLEAN, check,
+                            "active");
+    if (xfconf_channel_get_int (display_channel, "/NewDisplayExternalPrimary", -1) == -1)
+        gtk_switch_set_active (GTK_SWITCH (check), TRUE); /* default: make external primary */
 
     apply_button = GTK_WIDGET (gtk_builder_get_object (builder, "apply"));
     g_signal_connect (G_OBJECT (apply_button), "clicked", G_CALLBACK (display_setting_apply), builder);

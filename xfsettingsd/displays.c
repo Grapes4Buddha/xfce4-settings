@@ -68,7 +68,15 @@
 #define RRATE_PROP           OUTPUT_FMT "/RefreshRate"
 #define POSX_PROP            OUTPUT_FMT "/Position/X"
 #define POSY_PROP            OUTPUT_FMT "/Position/Y"
-#define NOTIFY_PROP          "/Notify"
+#define NOTIFY_PROP              "/Notify"
+#define NEW_DISPLAY_EXTEND_DIR   "/NewDisplayExtendDirection"
+#define NEW_DISPLAY_EXT_PRIMARY  "/NewDisplayExternalPrimary"
+
+/* Values for NEW_DISPLAY_EXTEND_DIR */
+#define EXTEND_DIR_RIGHT  0
+#define EXTEND_DIR_LEFT   1
+#define EXTEND_DIR_ABOVE  2
+#define EXTEND_DIR_BELOW  3
 
 
 
@@ -648,22 +656,13 @@ xfce_displays_helper_screen_on_event (GdkXEvent *xevent,
                         crtc = xfce_displays_helper_find_usable_crtc (helper, output);
                         if (crtc)
                         {
+                            guint k;
+                            XfceRRCrtc *ec;
+
                             crtc->mode = output->preferred_mode;
                             crtc->rotation = RR_Rotate_0;
-G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-                            if ((crtc->x > gdk_screen_width() + 1) || (crtc->y > gdk_screen_height() + 1)
-                                || autoconnect_mode == 2)
-                            {
-                                crtc->x = crtc->y = 0;
-                            }
-                            /* Extend to the right if configured */
-                            else if (autoconnect_mode == 3)
-                            {
-                                crtc->x = helper->width - crtc->width;
-                                crtc->y = 0;
-                            } /* else - leave values from last time we saw the monitor */
-G_GNUC_END_IGNORE_DEPRECATIONS
-                            /* set width and height */
+
+                            /* Resolve width/height from preferred mode before computing position */
                             for (j = 0; j < helper->resources->nmode; ++j)
                             {
                                 if (helper->resources->modes[j].id == output->preferred_mode)
@@ -673,6 +672,80 @@ G_GNUC_END_IGNORE_DEPRECATIONS
                                     break;
                                 }
                             }
+
+                            if (autoconnect_mode == 2)
+                            {
+                                /* Mirror: place new display at origin (same as existing displays) */
+                                crtc->x = crtc->y = 0;
+                            }
+                            else if (autoconnect_mode == 3)
+                            {
+                                /* Extend: position based on user-configured direction */
+                                gint dir = xfconf_channel_get_int (helper->channel,
+                                                                    NEW_DISPLAY_EXTEND_DIR,
+                                                                    EXTEND_DIR_RIGHT);
+
+                                if (dir == EXTEND_DIR_LEFT)
+                                {
+                                    /* Place new display at origin; shift all existing active
+                                     * CRTCs right by the new display's width */
+                                    crtc->x = 0;
+                                    crtc->y = 0;
+                                    for (k = 0; k < helper->crtcs->len; ++k)
+                                    {
+                                        ec = g_ptr_array_index (helper->crtcs, k);
+                                        if (ec != crtc && ec->mode != None && ec->noutput > 0)
+                                        {
+                                            ec->x += crtc->width;
+                                            ec->changed = TRUE;
+                                        }
+                                    }
+                                }
+                                else if (dir == EXTEND_DIR_ABOVE)
+                                {
+                                    /* Place new display at origin; shift all existing active
+                                     * CRTCs down by the new display's height */
+                                    crtc->x = 0;
+                                    crtc->y = 0;
+                                    for (k = 0; k < helper->crtcs->len; ++k)
+                                    {
+                                        ec = g_ptr_array_index (helper->crtcs, k);
+                                        if (ec != crtc && ec->mode != None && ec->noutput > 0)
+                                        {
+                                            ec->y += crtc->height;
+                                            ec->changed = TRUE;
+                                        }
+                                    }
+                                }
+                                else if (dir == EXTEND_DIR_BELOW)
+                                {
+                                    crtc->x = 0;
+                                    crtc->y = helper->height;
+                                }
+                                else /* EXTEND_DIR_RIGHT (default) */
+                                {
+                                    crtc->x = helper->width;
+                                    crtc->y = 0;
+                                }
+
+                                /* Optionally mark the new display as primary */
+                                if (xfconf_channel_get_bool (helper->channel,
+                                                             NEW_DISPLAY_EXT_PRIMARY, TRUE))
+                                    helper->primary = output->id;
+                            }
+                            else
+                            {
+                                /* Leave position from last time we saw this monitor, but
+                                 * sanity-check it is within the current screen bounds */
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+                                if ((crtc->x > gdk_screen_width() + 1) ||
+                                    (crtc->y > gdk_screen_height() + 1))
+                                {
+                                    crtc->x = crtc->y = 0;
+                                }
+G_GNUC_END_IGNORE_DEPRECATIONS
+                            }
+
                             xfce_displays_helper_set_outputs (crtc, output);
                             crtc->changed = TRUE;
                         }
